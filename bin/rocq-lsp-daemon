@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""
+Lightweight persistent supervisor around `coq-lsp` (Flèche + Petanque) for CLI agents.
+
+- Manages one `coq-lsp` process per Dune theory root (auto-configured from
+  `dune rocq top --no-build --toplevel=echo <file>` into a temp _RocqProject,
+  leaving the user's repo spotless).
+- Serves stateless JSON-RPC calls over a Unix domain socket from `rocq-lsp-ctl`:
+    check, query, save_vo, trim, reload, status, stop.
+- Enforces a per-worker physical RSS limit (default 40 GiB, ROCQ_MAX_RAM_GB).
+- On `save_vo`, emits (out.vo, out.glob, meta.json) into ~/.cache/rocq-vo-cache
+  so `rocq-shim` lets `dune build` adopt the verified .vo in ~5 ms.
+"""
+
+import hashlib
+import json
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(SCRIPT_DIR), "lib"))
+import vo_cache  # noqa: E402
+
+MAX_RAM_GB = float(os.environ.get("ROCQ_MAX_RAM_GB", "40"))
+
+
+def default_socket_path(server: str = "default") -> str:
+    d = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rocq-lsp-agent")
+    os.makedirs(d, exist_ok=True)
+    safe = "".join(c if c.isalnum() or c in "_.-" else "_" for c in server)
+    return os.path.join(d, f"{safe}.sock")
+
+
+def find_coq_lsp_bin(ws_root: str) -> str:
+    env_bin = os.environ.get("ROCQ_LSP_BIN")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    for rel in (
+        "_build/default/vendored/rocq-lsp/lsp-server/native/coq_lsp.exe",
+        "_build/install/default/bin/coq-lsp",
+    ):
+        cand = os.path.join(ws_root, rel)
+        if os.path.isfile(cand):
+            return cand
+    for name in ("coq-lsp", "rocq-lsp"):
+        for d in os.environ.get("PATH", "").split(os.pathsep):
+            p = os.path.join(d, name)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    raise RuntimeError("Could not find coq-lsp binary (set ROCQ_LSP_BIN)")
+
+
+def find_workspace_root(file_path: str) -> Tuple[str, str]:
+    """Return (dune_workspace_root, theory_dir)."""
+    cur = os.path.dirname(os.path.realpath(file_path))
+    theory_dir = cur
+    ws_root = cur
+    found_theory = False
+    while True:
+        if not found_theory and os.path.isfile(os.path.join(cur, "dune")):
+            try:
+                txt = open(os.path.join(cur, "dune")).read()
+                if "rocq.theory" in txt or "coq.theory" in txt:
+                    theory_dir = cur
+                    found_theory = True
+            except Exception:
+                pass
+        if os.path.isfile(os.path.join(cur, "dune-workspace")):
+            ws_root = cur
+            break
+        if os.path.isfile(os.path.join(cur, "dune-project")):
+            ws_root = cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ws_root, theory_dir
+
+
+def discover_dune_flags(ws_root: str, file_path: str) -> List[str]:
+    rel = os.path.relpath(os.path.realpath(file_path), ws_root)
+    env = os.environ.copy()
+    ws_bin = os.path.join(ws_root, "_build", "install", "default", "bin")
+    ws_lib = os.path.join(ws_root, "_build", "install", "default", "lib")
+    if os.path.isdir(ws_bin):
+        env["PATH"] = ws_bin + os.pathsep + env.get("PATH", "")
+    if os.path.isdir(ws_lib):
+        env["OCAMLPATH"] = ws_lib + (
+            os.pathsep + env["OCAMLPATH"] if env.get("OCAMLPATH") else ""
+        )
+    out = subprocess.check_output(
+        ["dune", "rocq", "top", "--no-build", "--toplevel=echo", rel],
+        cwd=ws_root,
+        env=env,
+        text=True,
+    )
+    return shlex.split(out.strip())
+
+
+def write_temp_rocqproject(
+    ws_root: str, theory_dir: str, raw_dune_args: List[str]
+) -> Tuple[str, List[str], Optional[str], set]:
+    """
+    Build a temp root directory containing _RocqProject with exact Dune flags
+    plus the source-tree -R mapping for `theory_dir` so `dirpath_of_uri` resolves
+    source files to the exact Dune logical path.
+
+    Returns (temp_root_dir, canonical_flags, ldir_prefix, extra_source_paths).
+    """
+    canonical, _, _, _, _ = vo_cache.canonicalize_rocq_args(raw_dune_args, ws_root)
+    # Find the logical path mapped to _build/default/<rel(theory_dir)>
+    rel_theory = os.path.relpath(theory_dir, ws_root)
+    build_theory = os.path.normpath(os.path.join(ws_root, "_build", "default", rel_theory))
+
+    lines: List[str] = []
+    extra_source_paths = set()
+    theory_lp: Optional[str] = None
+    theory_flag = "-R"
+
+    i = 0
+    n = len(canonical)
+    while i < n:
+        a = canonical[i]
+        if a in ("-Q", "-R") and i + 2 < n:
+            d, lp = canonical[i + 1], canonical[i + 2]
+            lines.append(f"{a} {d} {lp}")
+            if os.path.normpath(d) == build_theory:
+                theory_lp = lp
+                theory_flag = a
+            i += 3
+        elif a == "-I" and i + 1 < n:
+            lines.append(f"-I {canonical[i + 1]}")
+            i += 2
+        elif a in ("-w", "-native-compiler", "-coqlib", "-rocqlib") and i + 1 < n:
+            if a == "-w":
+                lines.append(f"-arg -w -arg {canonical[i + 1]}")
+            # Skip -native-compiler / -boot in _RocqProject extra_args if coq-lsp manages boot
+            i += 2
+        elif a == "-boot":
+            i += 1
+        elif a == "-rifrom" and i + 2 < n:
+            lines.append(f"-arg -rifrom -arg {canonical[i + 1]} -arg {canonical[i + 2]}")
+            i += 3
+        else:
+            lines.append(f"-arg {a}")
+            i += 1
+
+    # Add source-tree mapping so coq-lsp resolves source URIs to the exact logical path
+    if theory_lp is not None and os.path.normpath(theory_dir) != build_theory:
+        lines.append(f"{theory_flag} {theory_dir} {theory_lp}")
+        extra_source_paths.add(os.path.normpath(theory_dir))
+
+    key = hashlib.sha256(
+        (ws_root + "\0" + theory_dir + "\0" + "\n".join(lines)).encode()
+    ).hexdigest()[:16]
+    root_dir = os.path.join(
+        os.environ.get("TMPDIR", "/tmp"), "rocq-lsp-agent", "roots", key
+    )
+    os.makedirs(root_dir, exist_ok=True)
+    rp_path = os.path.join(root_dir, "_RocqProject")
+    with open(rp_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return root_dir, canonical, theory_lp, extra_source_paths
+
+
+def get_rss_kb(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except Exception:
+        pass
+    return 0
+
+
+class CoqLspWorker:
+    def __init__(self, ws_root: str, theory_dir: str, sample_file: str):
+        self.ws_root = ws_root
+        self.theory_dir = theory_dir
+        self.raw_dune_args = discover_dune_flags(ws_root, sample_file)
+        (
+            self.temp_root,
+            self.canonical_flags,
+            self.theory_lp,
+            self.extra_source_paths,
+        ) = write_temp_rocqproject(ws_root, theory_dir, self.raw_dune_args)
+        self.lock = threading.Lock()
+        self.next_id = 1
+        self.pending: Dict[int, Tuple[threading.Event, Dict[str, Any]]] = {}
+        self.diags: Dict[str, List[Dict[str, Any]]] = {}
+        self.docs: Dict[str, int] = {}  # uri -> version
+        self.closed = False
+
+        env = os.environ.copy()
+        ws_bin = os.path.join(ws_root, "_build", "install", "default", "bin")
+        ws_lib = os.path.join(ws_root, "_build", "install", "default", "lib")
+        if os.path.isdir(ws_bin):
+            env["PATH"] = ws_bin + os.pathsep + env.get("PATH", "")
+        if os.path.isdir(ws_lib):
+            env["OCAMLPATH"] = ws_lib + (
+                os.pathsep + env["OCAMLPATH"] if env.get("OCAMLPATH") else ""
+            )
+
+        coq_lsp = find_coq_lsp_bin(ws_root)
+        cmd = [coq_lsp]
+        coqlib = os.environ.get("ROCQ_COQLIB") or os.path.join(ws_root, "_build", "install", "default", "lib", "coq")
+        if os.path.isdir(coqlib):
+            cmd.append(f"--coqlib={coqlib}")
+        ml_dirs: List[str] = []
+        rel_theory = os.path.relpath(theory_dir, ws_root)
+        build_theory = os.path.normpath(os.path.join(ws_root, "_build", "default", rel_theory))
+        i = 0
+        n = len(self.canonical_flags)
+        while i < n:
+            a = self.canonical_flags[i]
+            if a in ("-Q", "-R") and i + 2 < n:
+                d, lp = self.canonical_flags[i + 1], self.canonical_flags[i + 2]
+                if os.path.isdir(d):
+                    cmd.extend([a, f"{d},{lp}"])
+                i += 3
+            elif a == "-I" and i + 1 < n:
+                ml_dirs.append(self.canonical_flags[i + 1])
+                i += 2
+            else:
+                i += 1
+        if self.theory_lp is not None and os.path.normpath(theory_dir) != build_theory:
+            cmd.extend(["-R", f"{theory_dir},{self.theory_lp}"])
+        if ml_dirs:
+            extra_ml = os.pathsep.join(ml_dirs)
+            if env.get("OCAMLPATH"):
+                env["OCAMLPATH"] = extra_ml + os.pathsep + env["OCAMLPATH"]
+            else:
+                env["OCAMLPATH"] = extra_ml
+
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        self.reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader_thread.start()
+        self.stderr_lines: List[str] = []
+        self.stderr_thread = threading.Thread(target=self._stderr_loop, daemon=True)
+        self.stderr_thread.start()
+        self._initialize()
+
+    def _stderr_loop(self) -> None:
+        assert self.proc.stderr is not None
+        for raw in self.proc.stderr:
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            self.stderr_lines.append(line)
+            if len(self.stderr_lines) > 200:
+                self.stderr_lines = self.stderr_lines[-200:]
+
+    def _send_raw(self, msg: Dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        body = json.dumps(msg).encode("utf-8")
+        header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        self.proc.stdin.write(header + body)
+        self.proc.stdin.flush()
+
+    def _read_loop(self) -> None:
+        assert self.proc.stdout is not None
+        stream = self.proc.stdout
+        while True:
+            headers: Dict[str, str] = {}
+            while True:
+                line = stream.readline()
+                if not line:
+                    self.closed = True
+                    # Wake all pending requests
+                    for ev, box in list(self.pending.values()):
+                        tail = " | ".join(self.stderr_lines[-5:])
+                        box["error"] = {"code": -32000, "message": f"coq-lsp exited: {tail}"}
+                        ev.set()
+                    return
+                line_s = line.decode("ascii", errors="replace").strip()
+                if not line_s:
+                    break
+                if ":" in line_s:
+                    k, v = line_s.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            cl = int(headers.get("content-length", "0"))
+            if cl <= 0:
+                continue
+            body = stream.read(cl)
+            if not body:
+                continue
+            msg = json.loads(body.decode("utf-8"))
+            if "id" in msg and ("result" in msg or "error" in msg):
+                rid = msg["id"]
+                entry = self.pending.pop(rid, None)
+                if entry is not None:
+                    ev, box = entry
+                    box.update(msg)
+                    ev.set()
+            elif msg.get("method") == "textDocument/publishDiagnostics":
+                p = msg.get("params", {})
+                uri = p.get("uri")
+                if uri:
+                    self.diags[uri] = p.get("diagnostics", [])
+
+    def request(self, method: str, params: Any, timeout: float = 300.0) -> Any:
+        rid = self.next_id
+        self.next_id += 1
+        ev = threading.Event()
+        box: Dict[str, Any] = {}
+        self.pending[rid] = (ev, box)
+        self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        if not ev.wait(timeout=timeout):
+            self.pending.pop(rid, None)
+            self.notify("$/cancelRequest", {"id": rid})
+            raise TimeoutError(f"Request {method} timed out after {timeout}s")
+        if "error" in box:
+            raise RuntimeError(json.dumps(box["error"]))
+        return box.get("result")
+
+    def notify(self, method: str, params: Any) -> None:
+        self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _initialize(self) -> None:
+        root_uri = Path(self.theory_dir).as_uri()
+        self.request(
+            "initialize",
+            {
+                "processId": os.getpid(),
+                "rootUri": root_uri,
+                "capabilities": {},
+                "initializationOptions": {
+                    "admit_on_bad_qed": False,
+                    "eager_diagnostics": True,
+                    "send_perf_data": False,
+                    "goal_after_tactic": True,
+                    "pp_type": 0,
+                },
+            },
+            timeout=60.0,
+        )
+        self.notify("initialized", {})
+
+    def sync_doc(self, file_path: str) -> Tuple[str, int, str]:
+        real_path = os.path.realpath(file_path)
+        uri = Path(real_path).as_uri()
+        with open(real_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        if uri not in self.docs:
+            ver = 1
+            self.docs[uri] = ver
+            self.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "coq",
+                        "version": ver,
+                        "text": text,
+                    }
+                },
+            )
+        else:
+            ver = self.docs[uri] + 1
+            self.docs[uri] = ver
+            self.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": ver},
+                    "contentChanges": [{"text": text}],
+                },
+            )
+        return uri, ver, text
+
+    def check(
+        self,
+        file_path: str,
+        line: Optional[int] = None,
+        col: Optional[int] = None,
+        timeout: float = 300.0,
+    ) -> Dict[str, Any]:
+        with self.lock:
+            uri, ver, text = self.sync_doc(file_path)
+            lines = text.splitlines()
+            if line is None:
+                pos_line = max(0, len(lines) - 1)
+                pos_char = len(lines[-1]) if lines else 0
+            else:
+                pos_line = max(0, min(line - 1, max(0, len(lines) - 1)))
+                if col is None:
+                    pos_char = len(lines[pos_line]) if lines else 0
+                else:
+                    pos_char = max(0, col)
+
+            res = self.request(
+                "proof/goals",
+                {
+                    "textDocument": {"uri": uri, "version": ver},
+                    "position": {"line": pos_line, "character": pos_char},
+                    "pp_format": "Str",
+                },
+                timeout=timeout,
+            )
+            diags = self.diags.get(uri, [])
+            errors = [
+                d
+                for d in diags
+                if d.get("severity") == 1
+                and d.get("range", {}).get("start", {}).get("line", 0) <= pos_line
+            ]
+            return {
+                "ok": len(errors) == 0,
+                "uri": uri,
+                "version": ver,
+                "position": {"line": pos_line + 1, "col": pos_char},
+                "errors": errors,
+                "goals": res.get("goals") if isinstance(res, dict) else None,
+                "messages": res.get("messages", []) if isinstance(res, dict) else [],
+                "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
+            }
+
+    def query(
+        self, file_path: str, line: int, col: int, command: str, timeout: float = 60.0
+    ) -> Dict[str, Any]:
+        with self.lock:
+            uri, ver, text = self.sync_doc(file_path)
+            lines = text.splitlines()
+            pos_line = max(0, min(line - 1, max(0, len(lines) - 1)))
+            pos_char = col if col >= 0 else (len(lines[pos_line]) if lines else 0)
+            cmd = command.strip()
+            if not cmd.endswith("."):
+                cmd += "."
+            res = self.request(
+                "petanque/run_at_point",
+                {
+                    "textDocument": {"uri": uri, "version": ver},
+                    "position": {"line": pos_line, "character": pos_char},
+                    "command": cmd,
+                },
+                timeout=timeout,
+            )
+            return {"ok": True, "result": res}
+
+    def save_vo(
+        self, file_path: str, timeout: float = 300.0
+    ) -> Dict[str, Any]:
+        with self.lock:
+            real_path = os.path.realpath(file_path)
+            uri, ver, text = self.sync_doc(real_path)
+            lines = text.splitlines()
+            pos_line = max(0, len(lines) - 1)
+            pos_char = len(lines[-1]) if lines else 0
+
+            # Wait for full document check to EOF
+            self.request(
+                "proof/goals",
+                {
+                    "textDocument": {"uri": uri, "version": ver},
+                    "position": {"line": pos_line, "character": pos_char},
+                    "pp_format": "Str",
+                },
+                timeout=timeout,
+            )
+            diags = self.diags.get(uri, [])
+            errors = [d for d in diags if d.get("severity") == 1]
+            if errors:
+                return {
+                    "ok": False,
+                    "error": "Document has error diagnostics; refusing to emit .vo",
+                    "errors": errors,
+                }
+
+            # Compute exact canonical key matching `rocq-shim`
+            rel_file = os.path.relpath(real_path, self.ws_root)
+            build_v = os.path.normpath(
+                os.path.join(self.ws_root, "_build", "default", rel_file)
+            )
+            _, _, _, _, ldir = vo_cache.canonicalize_rocq_args(
+                self.canonical_flags + [build_v], self.ws_root
+            )
+            if not ldir:
+                raise RuntimeError(f"Could not determine logical dirpath for {real_path}")
+
+            src_sha256 = vo_cache.sha256_file(real_path)
+            key = vo_cache.compute_cache_key(ldir, self.canonical_flags, src_sha256)
+            entry_dir, out_vo, out_glob, meta_path = vo_cache.cache_entry_paths(key)
+            os.makedirs(entry_dir, exist_ok=True)
+
+            t0 = time.monotonic()
+            res = self.request(
+                "coq/saveVo",
+                {
+                    "textDocument": {"uri": uri},
+                    "out_vo": out_vo,
+                    "out_glob": out_glob,
+                    "allow_errors": False,
+                    "return_meta": True,
+                },
+                timeout=timeout,
+            )
+            save_ms = (time.monotonic() - t0) * 1000.0
+            if not isinstance(res, dict) or res.get("ldir") != ldir:
+                raise RuntimeError(
+                    f"coq/saveVo ldir mismatch: expected {ldir}, got {res}"
+                )
+
+            meta = {
+                "v": vo_cache.CACHE_VERSION,
+                "key": key,
+                "ldir": ldir,
+                "source_file": real_path,
+                "src_sha256": src_sha256,
+                "zero_errors": True,
+                "deps": res.get("deps", []),
+                "saved_at": int(time.time()),
+            }
+            vo_cache.write_meta_atomic(meta_path, meta)
+            return {
+                "ok": True,
+                "key": key,
+                "ldir": ldir,
+                "vo": out_vo,
+                "glob": out_glob,
+                "meta": meta_path,
+                "dep_count": len(meta["deps"]),
+                "save_ms": round(save_ms, 1),
+                "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
+            }
+
+    def trim(self) -> None:
+        with self.lock:
+            self.notify("coq/trimCaches", {})
+
+    def reload(self) -> None:
+        with self.lock:
+            self.notify("coq/workspace_update", {})
+
+    def stop(self) -> None:
+        try:
+            self.request("shutdown", None, timeout=5.0)
+            self.notify("exit", None)
+        except Exception:
+            pass
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+class Daemon:
+    def __init__(self, sock_path: str):
+        self.sock_path = sock_path
+        self.workers: Dict[Tuple[str, str], CoqLspWorker] = {}
+        self.lock = threading.Lock()
+        self.running = True
+        self.watchdog_thread = threading.Thread(target=self._rss_watchdog, daemon=True)
+        self.watchdog_thread.start()
+
+    def _rss_watchdog(self) -> None:
+        limit_kb = int(MAX_RAM_GB * 1024 * 1024)
+        while self.running:
+            time.sleep(1.0)
+            with self.lock:
+                dead = []
+                for k, w in self.workers.items():
+                    if w.closed or w.proc.poll() is not None:
+                        dead.append(k)
+                        continue
+                    rss = get_rss_kb(w.proc.pid)
+                    if rss > limit_kb:
+                        sys.stderr.write(
+                            f"[rocq-lsp-daemon] KILLING worker {k} pid={w.proc.pid} RSS={rss/1048576:.2f} GiB > {MAX_RAM_GB} GiB\n"
+                        )
+                        w.proc.kill()
+                        dead.append(k)
+                for k in dead:
+                    self.workers.pop(k, None)
+
+    def get_worker(self, file_path: str) -> CoqLspWorker:
+        ws_root, theory_dir = find_workspace_root(file_path)
+        key = (ws_root, theory_dir)
+        with self.lock:
+            w = self.workers.get(key)
+            if w is None or w.closed or w.proc.poll() is not None:
+                w = CoqLspWorker(ws_root, theory_dir, file_path)
+                self.workers[key] = w
+            return w
+
+    def handle(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        action = req.get("action")
+        try:
+            if action == "ping":
+                return {"ok": True, "pid": os.getpid()}
+            if action == "status":
+                with self.lock:
+                    ws = [
+                        {
+                            "ws_root": k[0],
+                            "theory_dir": k[1],
+                            "pid": w.proc.pid,
+                            "rss_gib": round(get_rss_kb(w.proc.pid) / 1048576.0, 2),
+                            "open_docs": list(w.docs.keys()),
+                        }
+                        for k, w in self.workers.items()
+                    ]
+                return {"ok": True, "pid": os.getpid(), "workers": ws}
+            if action == "stop":
+                with self.lock:
+                    for w in self.workers.values():
+                        w.stop()
+                    self.workers.clear()
+                self.running = False
+                return {"ok": True}
+            if action == "trim":
+                with self.lock:
+                    for w in self.workers.values():
+                        w.trim()
+                return {"ok": True}
+            if action == "reload":
+                with self.lock:
+                    for w in self.workers.values():
+                        w.reload()
+                return {"ok": True}
+
+            file_path = req["file"]
+            w = self.get_worker(file_path)
+            if action == "check":
+                return w.check(
+                    file_path,
+                    line=req.get("line"),
+                    col=req.get("col"),
+                    timeout=float(req.get("timeout", 300.0)),
+                )
+            if action == "query":
+                return w.query(
+                    file_path,
+                    line=int(req["line"]),
+                    col=int(req.get("col", -1)),
+                    command=req["command"],
+                    timeout=float(req.get("timeout", 60.0)),
+                )
+            if action == "save_vo":
+                return w.save_vo(
+                    file_path,
+                    timeout=float(req.get("timeout", 300.0)),
+                )
+            return {"ok": False, "error": f"Unknown action: {action}"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def serve(self) -> None:
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        srv.listen(16)
+        srv.settimeout(1.0)
+        try:
+            while self.running:
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    data = b""
+                    while True:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                        if b"\n" in data:
+                            break
+                    if not data:
+                        continue
+                    req = json.loads(data.decode("utf-8"))
+                    resp = self.handle(req)
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        finally:
+            srv.close()
+            if os.path.exists(self.sock_path):
+                try:
+                    os.unlink(self.sock_path)
+                except OSError:
+                    pass
+
+
+def main() -> None:
+    server = sys.argv[1] if len(sys.argv) > 1 else "default"
+    sock_path = default_socket_path(server)
+    d = Daemon(sock_path)
+    signal.signal(signal.SIGTERM, lambda *_: setattr(d, "running", False))
+    signal.signal(signal.SIGINT, lambda *_: setattr(d, "running", False))
+    d.serve()
+
+
+if __name__ == "__main__":
+    main()

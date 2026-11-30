@@ -1,0 +1,76 @@
+# rocq-lsp-for-cli-agents
+
+Incremental Rocq/Coq proof development for CLI agents (and humans) powered by
+[`rocq-lsp`](https://github.com/rocq-community/rocq-lsp) (Flèche + Petanque),
+with **zero-recompile Dune `.vo` adoption** via a stateless filesystem cache
+(`rocq-shim`) — requiring **zero changes to Rocq or Dune source code**.
+
+## Architecture
+
+```text
+Agent / Editor
+  ├── rocq-lsp-ctl check / query / save-vo
+  │       └─► rocq-lsp-daemon (1 coq-lsp worker per Dune theory, 40 GiB RSS cap)
+  │               └─► coq/saveVo (error-gated!) writes:
+  │                     ~/.cache/rocq-vo-cache/<key[:2]>/<key>/{out.vo, out.glob, meta.json}
+  │
+  └── dune build target.vo
+          └─► rocq-shim (stateless, ~25ms, works even after daemon stops!)
+                  ├─ HIT (exact flags + sha256(src) + all dep .vo MD5s match, zero_errors=true):
+                  │    copies out.vo + out.glob to Dune targets -> Dune records in _build/.db & DUNE_CACHE
+                  └─ MISS (or ROCQ_VO_CACHE_BYPASS=1):
+                       execs real `rocq compile "$@"`
+```
+
+## Benchmarks (Real Monad Verification Workspace, Rocq 9.4+alpha)
+
+- `monad/asmproofs/MulBytes.v` (127 lines, 202 deps):
+  - `rocq-lsp-ctl save-vo`: **158.8 ms** (0.36 GiB RSS)
+  - Real `dune build` via `rocq-shim`: **CACHE HIT in 54.8 ms**; downstream `MathS.v` compiled cleanly against the cached `MulBytes.vo`; second `dune build` was a 0-compile no-op.
+- `monad/asmproofs/MathS.v` (1,662 lines, Jasmin + MathComp + Iris, 724 deps):
+  - Interactive check to EOF: **56.6 s** (3.18 GiB RSS)
+  - `rocq-lsp-ctl save-vo`: **496.5 ms** (3.19 GiB RSS)
+  - `rocq-shim` cache HIT (with daemon stopped): **337.9 ms** (**167× faster** than cold recompile).
+- Soundness tests:
+  - Broken `Qed.` cleanly refused (`"Document has error diagnostics; refusing to emit .vo"`).
+  - Rebuilding an upstream `.vo` dependency automatically invalidated downstream cache entries and triggered a clean fallback to `rocq compile`.
+
+## Repository Layout
+
+- `bin/rocq-shim` — stateless `rocq` wrapper for Dune (zero pip deps, zero socket/daemon needed at `dune build` time)
+- `bin/rocq-lsp-ctl` — stateless CLI (`check`, `query`, `save-vo`, `trim`, `reload`, `status`, `stop`)
+- `bin/rocq-lsp-daemon` — persistent `coq-lsp` supervisor (per-theory Dune flag discovery + 40 GiB RSS guard)
+- `lib/vo_cache.py` — shared canonical flag normalization & cache verification
+- `patches/rocq-lsp-save-vo-meta.patch` — minimal upstreamable patch for `rocq-community/rocq-lsp` (error-gated `coq/saveVo`, atomic `out_vo`/`out_glob`, kernel `Library.loaded_libraries` dep digests)
+- `scripts/setup-dune-shim.sh` — one-command directory-scoped Dune wiring (works even with in-tree vendored Rocq!)
+- `scripts/cache-inspect.sh` — inspect hit/miss stats and cache size (`--clear` to wipe)
+- `skill/SKILL.md` — drop-in skill file for Antigravity / Claude Code / Codex
+- `tests/test_cache_and_shim.py` — unit & integration tests
+
+## Quickstart
+
+### 1. Apply the `coq-lsp` patch & build `coq-lsp`
+```sh
+git -C path/to/rocq-lsp apply /path/to/rocq-lsp-for-cli-agents/patches/rocq-lsp-save-vo-meta.patch
+dune build coq-lsp
+```
+
+### 2. Wire `rocq-shim` into your Dune theory (or `$PATH` for opam workspaces)
+```sh
+# Composed / vendored-Rocq Dune workspace (directory-scoped — zero rebuild of vendored/ or fmdeps/):
+./scripts/setup-dune-shim.sh path/to/your/theory
+
+# Or for opam-installed Rocq:
+eval "$(./scripts/setup-dune-shim.sh --path-only)"
+```
+
+### 3. Develop interactively, emit `.vo`, and let Dune adopt it
+```sh
+./bin/rocq-lsp-ctl check path/to/your/theory/Foo.v --line 80
+./bin/rocq-lsp-ctl query path/to/your/theory/Foo.v 80 "Search bar."
+./bin/rocq-lsp-ctl save-vo path/to/your/theory/Foo.v
+ROCQ_VO_CACHE_VERBOSE=1 dune build path/to/your/theory/Foo.vo
+```
+
+### 4. Install the Agent Skill
+Copy `skill/SKILL.md` to `~/.gemini/config/skills/rocq-lsp-vo/SKILL.md` (or `.agents/skills/rocq-lsp-vo/SKILL.md`).

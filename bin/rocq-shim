@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""
+Stateless `rocq` wrapper for Dune (zero Rocq/Dune source patches, zero socket daemon).
+
+When invoked as `rocq compile ... Foo.v`:
+  1. Computes the canonical cache key (ldir, normalized flags, sha256(Foo.v)).
+  2. Looks up ~/.cache/rocq-vo-cache/<key[:2]>/<key>/{out.vo, out.glob, meta.json}.
+  3. Verifies zero_errors=true and exact MD5 match for every loaded .vo dependency.
+  4. On HIT: copies out.vo and out.glob into Dune's target paths (~5 ms) and exits 0.
+  5. On MISS (or any non-compile subcommand / -vos / -vok / ROCQ_VO_CACHE_BYPASS=1):
+     transparently execs the real `rocq` binary.
+"""
+
+import os
+import shutil
+import sys
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(SCRIPT_DIR), "lib"))
+import vo_cache  # noqa: E402
+
+
+def find_real_rocq() -> str:
+    env_real = os.environ.get("ROCQ_SHIM_REAL_ROCQ")
+    if env_real and os.path.isfile(env_real):
+        return env_real
+    # Check workspace composed build binary if running inside _build/default
+    cwd = os.getcwd()
+    cand = os.path.join(cwd, "vendored", "rocq", "topbin", "rocq.exe")
+    if os.path.isfile(cand):
+        return cand
+    # Walk up to find _build/install/default/bin/rocq
+    cur = cwd
+    for _ in range(8):
+        c2 = os.path.join(cur, "_build", "install", "default", "bin", "rocq")
+        if os.path.isfile(c2) and os.path.realpath(c2) != os.path.realpath(__file__):
+            return c2
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    # Fallback to PATH excluding ourselves
+    self_real = os.path.realpath(__file__)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, "rocq")
+        if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.realpath(p) != self_real:
+            return p
+    sys.stderr.write("rocq-shim: could not locate real rocq binary (set ROCQ_SHIM_REAL_ROCQ)\n")
+    sys.exit(127)
+
+
+def record_stat(kind: str, ldir: str, elapsed_ms: float) -> None:
+    if os.environ.get("ROCQ_VO_CACHE_STATS", "1") == "0":
+        return
+    try:
+        cdir = vo_cache.default_cache_dir()
+        os.makedirs(cdir, exist_ok=True)
+        with open(os.path.join(cdir, "stats.log"), "a") as f:
+            f.write(f"{int(time.time())} {kind} {ldir} {elapsed_ms:.1f}ms\n")
+    except Exception:
+        pass
+
+
+def ensure_ocamlpath(real_rocq: str) -> None:
+    cand_lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(real_rocq))), "lib")
+    if os.path.isdir(os.path.join(cand_lib, "rocq-runtime")):
+        cur = os.environ.get("OCAMLPATH", "")
+        parts = [x for x in cur.split(os.pathsep) if x]
+        if cand_lib not in parts:
+            os.environ["OCAMLPATH"] = os.pathsep.join([cand_lib] + parts)
+
+
+def main() -> None:
+    t0 = time.monotonic()
+    argv = sys.argv[1:]
+    real_rocq = find_real_rocq()
+    ensure_ocamlpath(real_rocq)
+
+    # Fast-path bypass for non-compile subcommands, special modes, or explicit bypass
+    if (
+        os.environ.get("ROCQ_VO_CACHE_BYPASS") == "1"
+        or len(argv) < 2
+        or argv[0] not in ("compile", "c")
+        or any(f in argv for f in ("-vos", "-vok", "-vio", "-quick", "-output-context", "-native-compiler-yes"))
+    ):
+        os.execv(real_rocq, [real_rocq] + argv)
+
+    # Check if -native-compiler yes is passed (coq-lsp emits output_native_objects=false)
+    for idx, a in enumerate(argv):
+        if a == "-native-compiler" and idx + 1 < len(argv) and argv[idx + 1] == "yes":
+            os.execv(real_rocq, [real_rocq] + argv)
+
+    cwd = os.getcwd()
+    compile_args = argv[1:]
+    canonical_flags, input_v, out_vo, out_glob, ldir = vo_cache.canonicalize_rocq_args(
+        compile_args, cwd
+    )
+
+    if not input_v or not os.path.isfile(input_v) or not ldir:
+        os.execv(real_rocq, [real_rocq] + argv)
+
+    # Default target paths match `rocq compile` behavior
+    if out_vo is None:
+        out_vo = os.path.splitext(input_v)[0] + ".vo"
+    no_glob = "-no-glob" in compile_args
+    if not no_glob and out_glob is None:
+        out_glob = os.path.splitext(out_vo)[0] + ".glob"
+
+    src_sha256 = vo_cache.sha256_file(input_v)
+    key = vo_cache.compute_cache_key(ldir, canonical_flags, src_sha256)
+    hit = vo_cache.verify_cache_entry(key, ldir, src_sha256)
+
+    if hit is not None:
+        cached_vo, cached_glob, _meta = hit
+        os.makedirs(os.path.dirname(out_vo), exist_ok=True)
+        shutil.copyfile(cached_vo, out_vo)
+        if not no_glob and out_glob is not None:
+            os.makedirs(os.path.dirname(out_glob), exist_ok=True)
+            shutil.copyfile(cached_glob, out_glob)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        record_stat("HIT", ldir, elapsed_ms)
+        if os.environ.get("ROCQ_VO_CACHE_VERBOSE") == "1":
+            sys.stderr.write(f"[rocq-shim] CACHE HIT {ldir} ({elapsed_ms:.1f} ms)\n")
+        sys.exit(0)
+
+    record_stat("MISS", ldir, (time.monotonic() - t0) * 1000.0)
+    os.execv(real_rocq, [real_rocq] + argv)
+
+
+if __name__ == "__main__":
+    main()

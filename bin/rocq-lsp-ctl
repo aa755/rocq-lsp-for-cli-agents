@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Stateless CLI client for `rocq-lsp-daemon` (replaces rocqagent-call)."""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+
+
+def socket_path(server: str) -> str:
+    d = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rocq-lsp-agent")
+    os.makedirs(d, exist_ok=True)
+    safe = "".join(c if c.isalnum() or c in "_.-" else "_" for c in server)
+    return os.path.join(d, f"{safe}.sock")
+
+
+def call_daemon(server: str, payload: dict, auto_start: bool = True) -> dict:
+    sp = socket_path(server)
+    if not os.path.exists(sp) and auto_start:
+        daemon_bin = os.path.join(SCRIPT_DIR, "rocq-lsp-daemon")
+        log_path = sp + ".log"
+        with open(log_path, "ab") as logf:
+            subprocess.Popen(
+                [sys.executable, daemon_bin, server],
+                stdin=subprocess.DEVNULL,
+                stdout=logf,
+                stderr=logf,
+                start_new_session=True,
+            )
+        for _ in range(50):
+            if os.path.exists(sp):
+                break
+            time.sleep(0.1)
+    if not os.path.exists(sp):
+        return {"ok": False, "error": f"Daemon socket {sp} not running"}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(float(payload.get("timeout", 300.0)) + 15.0)
+    s.connect(sp)
+    s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+    s.shutdown(socket.SHUT_WR)
+    chunks = []
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        chunks.append(b)
+    s.close()
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="rocq-lsp-ctl")
+    p.add_argument("--server", default=os.environ.get("ROCQ_LSP_SERVER", "default"))
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("check")
+    pc.add_argument("file")
+    pc.add_argument("--line", type=int, default=None)
+    pc.add_argument("--col", type=int, default=None)
+    pc.add_argument("--timeout", type=float, default=300.0)
+
+    pq = sub.add_parser("query")
+    pq.add_argument("file")
+    pq.add_argument("line", type=int)
+    pq.add_argument("command")
+    pq.add_argument("--col", type=int, default=-1)
+    pq.add_argument("--timeout", type=float, default=60.0)
+
+    ps = sub.add_parser("save-vo")
+    ps.add_argument("file")
+    ps.add_argument("--timeout", type=float, default=300.0)
+
+    sub.add_parser("trim")
+    sub.add_parser("reload")
+    sub.add_parser("status")
+    sub.add_parser("stop")
+
+    args = p.parse_args()
+    if args.cmd == "check":
+        res = call_daemon(
+            args.server,
+            {
+                "action": "check",
+                "file": os.path.realpath(args.file),
+                "line": args.line,
+                "col": args.col,
+                "timeout": args.timeout,
+            },
+        )
+    elif args.cmd == "query":
+        res = call_daemon(
+            args.server,
+            {
+                "action": "query",
+                "file": os.path.realpath(args.file),
+                "line": args.line,
+                "col": args.col,
+                "command": args.command,
+                "timeout": args.timeout,
+            },
+        )
+    elif args.cmd == "save-vo":
+        res = call_daemon(
+            args.server,
+            {
+                "action": "save_vo",
+                "file": os.path.realpath(args.file),
+                "timeout": args.timeout,
+            },
+        )
+    elif args.cmd in ("trim", "reload", "status", "stop"):
+        res = call_daemon(
+            args.server, {"action": args.cmd}, auto_start=(args.cmd != "stop")
+        )
+    else:
+        raise SystemExit(2)
+
+    print(json.dumps(res, indent=2))
+    if not res.get("ok", False):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
