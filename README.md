@@ -41,7 +41,7 @@ Agent / Editor
 - `bin/rocq-lsp-ctl` — stateless CLI (`check`, `query`, `save-vo`, `trim`, `reload`, `status`, `stop`)
 - `bin/rocq-lsp-daemon` — persistent `coq-lsp` supervisor (per-theory Dune flag discovery + 40 GiB RSS guard)
 - `lib/vo_cache.py` — shared canonical flag normalization & cache verification
-- `patches/rocq-lsp-save-vo-meta.patch` — minimal upstreamable patch for `rocq-community/rocq-lsp` (error-gated `coq/saveVo`, atomic `out_vo`/`out_glob`, kernel `Library.loaded_libraries` dep digests)
+- `patches/rocq-lsp-save-vo-meta.patch` — minimal patch submitted upstream as [`rocq-community/rocq-lsp#1131`](https://github.com/rocq-community/rocq-lsp/pull/1131) (error-gated `coq/saveVo`, atomic `out_vo`/`out_glob`, kernel `Library.loaded_libraries` dep digests)
 - `scripts/setup-dune-shim.sh` — one-command directory-scoped Dune wiring (works even with in-tree vendored Rocq!)
 - `scripts/cache-inspect.sh` — inspect hit/miss stats and cache size (`--clear` to wipe)
 - `skill/SKILL.md` — drop-in skill file for Antigravity / Claude Code / Codex
