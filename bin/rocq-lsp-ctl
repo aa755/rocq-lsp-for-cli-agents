@@ -39,7 +39,7 @@ def call_daemon(server: str, payload: dict, auto_start: bool = True) -> dict:
     if not os.path.exists(sp):
         return {"ok": False, "error": f"Daemon socket {sp} not running"}
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(float(payload.get("timeout", 300.0)) + 15.0)
+    s.settimeout(float(payload.get("timeout", 300.0)) + 20.0)
     s.connect(sp)
     s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
     s.shutdown(socket.SHUT_WR)
@@ -53,32 +53,82 @@ def call_daemon(server: str, payload: dict, auto_start: bool = True) -> dict:
     return json.loads(b"".join(chunks).decode("utf-8"))
 
 
+def parse_query_args(parser: argparse.ArgumentParser, args: argparse.Namespace):
+    """Support both `query FILE LINE CMD` and `query FILE --line LINE CMD`."""
+    if args.line is not None:
+        if args.command is not None:
+            parser.error("query with --line expects exactly one COMMAND argument")
+        line = args.line
+        command = args.line_or_cmd
+    else:
+        if args.command is None:
+            parser.error("query expects: FILE LINE COMMAND (or FILE --line LINE COMMAND)")
+        try:
+            line = int(args.line_or_cmd)
+        except ValueError:
+            parser.error(f"invalid line number: {args.line_or_cmd!r}")
+        command = args.command
+    if args.before and args.col is not None:
+        parser.error("cannot specify both --before and --col")
+    col = 0 if args.before else (args.col if args.col is not None else -1)
+    return line, col, command
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="rocq-lsp-ctl")
     p.add_argument("--server", default=os.environ.get("ROCQ_LSP_SERVER", "default"))
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pc = sub.add_parser("check")
+    pc = sub.add_parser("check", help="Check file to EOF or to --line [--col]")
     pc.add_argument("file")
     pc.add_argument("--line", type=int, default=None)
     pc.add_argument("--col", type=int, default=None)
     pc.add_argument("--timeout", type=float, default=300.0)
+    pc.add_argument(
+        "--errors-only",
+        action="store_true",
+        help="Omit goals from JSON output (reduces payload size on large contexts)",
+    )
+    pc.add_argument(
+        "--max-goal-chars",
+        type=int,
+        default=None,
+        help="Truncate goal/hypothesis/error strings longer than N chars",
+    )
 
-    pq = sub.add_parser("query")
+    pq = sub.add_parser(
+        "query",
+        help="Run a side-effect-free Petanque query at a line (end of line by default; use --before for col 0)",
+    )
     pq.add_argument("file")
-    pq.add_argument("line", type=int)
-    pq.add_argument("command")
-    pq.add_argument("--col", type=int, default=-1)
+    pq.add_argument("--line", type=int, default=None, help="1-based line number (optional alias for positional LINE)")
+    pq.add_argument(
+        "--before",
+        action="store_true",
+        help="Run at column 0 of LINE (before executing the tactic on LINE)",
+    )
+    pq.add_argument("--col", type=int, default=None, help="0-based column offset (default: end of line)")
     pq.add_argument("--timeout", type=float, default=60.0)
+    pq.add_argument(
+        "--max-goal-chars",
+        type=int,
+        default=None,
+        help="Truncate strings in query result longer than N chars",
+    )
+    pq.add_argument("line_or_cmd", metavar="LINE|COMMAND")
+    pq.add_argument("command", nargs="?", default=None, metavar="COMMAND")
 
-    ps = sub.add_parser("save-vo")
+    ps = sub.add_parser("save-vo", help="Check to EOF and emit verified .vo/.glob into cache")
     ps.add_argument("file")
     ps.add_argument("--timeout", type=float, default=300.0)
 
-    sub.add_parser("trim")
-    sub.add_parser("reload")
-    sub.add_parser("status")
-    sub.add_parser("stop")
+    pclose = sub.add_parser("close", help="Close document in coq-lsp (textDocument/didClose) to free memory")
+    pclose.add_argument("file")
+
+    sub.add_parser("trim", help="Send coq/trimCaches to active workers")
+    sub.add_parser("reload", help="Send coq/workspace_update to active workers")
+    sub.add_parser("status", help="Show daemon and worker status (non-blocking)")
+    sub.add_parser("stop", help="Stop workers and daemon (non-blocking)")
 
     args = p.parse_args()
     if args.cmd == "check":
@@ -90,18 +140,22 @@ def main() -> None:
                 "line": args.line,
                 "col": args.col,
                 "timeout": args.timeout,
+                "errors_only": args.errors_only,
+                "max_goal_chars": args.max_goal_chars,
             },
         )
     elif args.cmd == "query":
+        line, col, command = parse_query_args(pq, args)
         res = call_daemon(
             args.server,
             {
                 "action": "query",
                 "file": os.path.realpath(args.file),
-                "line": args.line,
-                "col": args.col,
-                "command": args.command,
+                "line": line,
+                "col": col,
+                "command": command,
                 "timeout": args.timeout,
+                "max_goal_chars": args.max_goal_chars,
             },
         )
     elif args.cmd == "save-vo":
@@ -112,6 +166,15 @@ def main() -> None:
                 "file": os.path.realpath(args.file),
                 "timeout": args.timeout,
             },
+        )
+    elif args.cmd == "close":
+        res = call_daemon(
+            args.server,
+            {
+                "action": "close",
+                "file": os.path.realpath(args.file),
+            },
+            auto_start=False,
         )
     elif args.cmd in ("trim", "reload", "status", "stop"):
         res = call_daemon(

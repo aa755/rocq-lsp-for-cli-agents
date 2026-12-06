@@ -6,8 +6,13 @@ Lightweight persistent supervisor around `coq-lsp` (Flèche + Petanque) for CLI 
   `dune rocq top --no-build --toplevel=echo <file>` into a temp _RocqProject,
   leaving the user's repo spotless).
 - Serves stateless JSON-RPC calls over a Unix domain socket from `rocq-lsp-ctl`:
-    check, query, save_vo, trim, reload, status, stop.
-- Enforces a per-worker physical RSS limit (default 40 GiB, ROCQ_MAX_RAM_GB).
+    check, query, save_vo, close, trim, reload, status, stop.
+- Runs `coq-lsp` in lazy on-demand mode (`check_only_on_request: true`) by default
+  so checking `--line L` never wastes CPU/RAM on broken tactics below `L`.
+- Skips no-op `textDocument/didChange` when file contents are unchanged.
+- Verifies cancellation after timeouts and kills truly wedged workers.
+- Enforces a per-worker physical RSS limit (default 40 GiB, ROCQ_MAX_RAM_GB)
+  with proactive `coq/trimCaches` at ROCQ_TRIM_RAM_GB (default 80% of max).
 - On `save_vo`, emits (out.vo, out.glob, meta.json) into ~/.cache/rocq-vo-cache
   so `rocq-shim` lets `dune build` adopt the verified .vo in ~5 ms.
 """
@@ -20,7 +25,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -31,6 +35,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(SCRIPT_DIR), "lib"))
 import vo_cache  # noqa: E402
 
 MAX_RAM_GB = float(os.environ.get("ROCQ_MAX_RAM_GB", "40"))
+TRIM_RAM_GB = float(os.environ.get("ROCQ_TRIM_RAM_GB", str(round(MAX_RAM_GB * 0.80, 2))))
+TRIM_COOLDOWN_SEC = float(os.environ.get("ROCQ_TRIM_COOLDOWN_SEC", "60"))
+CANCEL_GRACE_SEC = float(os.environ.get("ROCQ_CANCEL_GRACE_SEC", "5"))
+EAGER_CHECK = os.environ.get("ROCQ_LSP_EAGER", "0") == "1"
+
+
+class WorkerWedgedError(TimeoutError):
+    """Raised when a worker fails to respond to $/cancelRequest and is killed."""
 
 
 def default_socket_path(server: str = "default") -> str:
@@ -87,6 +99,9 @@ def find_workspace_root(file_path: str) -> Tuple[str, str]:
 
 
 def discover_dune_flags(ws_root: str, file_path: str) -> List[str]:
+    override = os.environ.get("ROCQ_LSP_RAW_ARGS")
+    if override is not None:
+        return shlex.split(override)
     rel = os.path.relpath(os.path.realpath(file_path), ws_root)
     env = os.environ.copy()
     ws_bin = os.path.join(ws_root, "_build", "install", "default", "bin")
@@ -117,7 +132,6 @@ def write_temp_rocqproject(
     Returns (temp_root_dir, canonical_flags, ldir_prefix, extra_source_paths).
     """
     canonical, _, _, _, _ = vo_cache.canonicalize_rocq_args(raw_dune_args, ws_root)
-    # Find the logical path mapped to _build/default/<rel(theory_dir)>
     rel_theory = os.path.relpath(theory_dir, ws_root)
     build_theory = os.path.normpath(os.path.join(ws_root, "_build", "default", rel_theory))
 
@@ -143,7 +157,6 @@ def write_temp_rocqproject(
         elif a in ("-w", "-native-compiler", "-coqlib", "-rocqlib") and i + 1 < n:
             if a == "-w":
                 lines.append(f"-arg -w -arg {canonical[i + 1]}")
-            # Skip -native-compiler / -boot in _RocqProject extra_args if coq-lsp manages boot
             i += 2
         elif a == "-boot":
             i += 1
@@ -154,7 +167,6 @@ def write_temp_rocqproject(
             lines.append(f"-arg {a}")
             i += 1
 
-    # Add source-tree mapping so coq-lsp resolves source URIs to the exact logical path
     if theory_lp is not None and os.path.normpath(theory_dir) != build_theory:
         lines.append(f"{theory_flag} {theory_dir} {theory_lp}")
         extra_source_paths.add(os.path.normpath(theory_dir))
@@ -183,6 +195,25 @@ def get_rss_kb(pid: int) -> int:
     return 0
 
 
+def truncate_text(s: str, max_chars: int) -> str:
+    if len(s) <= max_chars:
+        return s
+    return s[:max_chars] + f" ... [truncated, {len(s)} chars total]"
+
+
+def truncate_payload(obj: Any, max_chars: Optional[int]) -> Any:
+    """Recursively truncate long strings inside goals/errors when requested."""
+    if max_chars is None or max_chars <= 0:
+        return obj
+    if isinstance(obj, str):
+        return truncate_text(obj, max_chars)
+    if isinstance(obj, list):
+        return [truncate_payload(x, max_chars) for x in obj]
+    if isinstance(obj, dict):
+        return {k: truncate_payload(v, max_chars) for k, v in obj.items()}
+    return obj
+
+
 class CoqLspWorker:
     def __init__(self, ws_root: str, theory_dir: str, sample_file: str):
         self.ws_root = ws_root
@@ -195,11 +226,22 @@ class CoqLspWorker:
             self.extra_source_paths,
         ) = write_temp_rocqproject(ws_root, theory_dir, self.raw_dune_args)
         self.lock = threading.Lock()
+        self.io_lock = threading.Lock()
+        self.pending_lock = threading.Lock()
         self.next_id = 1
         self.pending: Dict[int, Tuple[threading.Event, Dict[str, Any]]] = {}
         self.diags: Dict[str, List[Dict[str, Any]]] = {}
         self.docs: Dict[str, int] = {}  # uri -> version
+        self.doc_hashes: Dict[str, str] = {}  # uri -> sha256(text)
         self.closed = False
+        self.wedged = False
+        self.last_trim_at = 0.0
+
+        # Lock-free observable status fields
+        self.busy = False
+        self.current_action: Optional[str] = None
+        self.current_file: Optional[str] = None
+        self.action_started_at: Optional[float] = None
 
         env = os.environ.copy()
         ws_bin = os.path.join(ws_root, "_build", "install", "default", "bin")
@@ -213,12 +255,16 @@ class CoqLspWorker:
 
         coq_lsp = find_coq_lsp_bin(ws_root)
         cmd = [coq_lsp]
-        coqlib = os.environ.get("ROCQ_COQLIB") or os.path.join(ws_root, "_build", "install", "default", "lib", "coq")
+        coqlib = os.environ.get("ROCQ_COQLIB") or os.path.join(
+            ws_root, "_build", "install", "default", "lib", "coq"
+        )
         if os.path.isdir(coqlib):
             cmd.append(f"--coqlib={coqlib}")
         ml_dirs: List[str] = []
         rel_theory = os.path.relpath(theory_dir, ws_root)
-        build_theory = os.path.normpath(os.path.join(ws_root, "_build", "default", rel_theory))
+        build_theory = os.path.normpath(
+            os.path.join(ws_root, "_build", "default", rel_theory)
+        )
         i = 0
         n = len(self.canonical_flags)
         while i < n:
@@ -268,8 +314,9 @@ class CoqLspWorker:
         assert self.proc.stdin is not None
         body = json.dumps(msg).encode("utf-8")
         header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-        self.proc.stdin.write(header + body)
-        self.proc.stdin.flush()
+        with self.io_lock:
+            self.proc.stdin.write(header + body)
+            self.proc.stdin.flush()
 
     def _read_loop(self) -> None:
         assert self.proc.stdout is not None
@@ -280,10 +327,15 @@ class CoqLspWorker:
                 line = stream.readline()
                 if not line:
                     self.closed = True
-                    # Wake all pending requests
-                    for ev, box in list(self.pending.values()):
-                        tail = " | ".join(self.stderr_lines[-5:])
-                        box["error"] = {"code": -32000, "message": f"coq-lsp exited: {tail}"}
+                    with self.pending_lock:
+                        entries = list(self.pending.values())
+                        self.pending.clear()
+                    tail = " | ".join(self.stderr_lines[-5:])
+                    for ev, box in entries:
+                        box["error"] = {
+                            "code": -32000,
+                            "message": f"coq-lsp exited: {tail}",
+                        }
                         ev.set()
                     return
                 line_s = line.decode("ascii", errors="replace").strip()
@@ -301,7 +353,8 @@ class CoqLspWorker:
             msg = json.loads(body.decode("utf-8"))
             if "id" in msg and ("result" in msg or "error" in msg):
                 rid = msg["id"]
-                entry = self.pending.pop(rid, None)
+                with self.pending_lock:
+                    entry = self.pending.pop(rid, None)
                 if entry is not None:
                     ev, box = entry
                     box.update(msg)
@@ -312,17 +365,46 @@ class CoqLspWorker:
                 if uri:
                     self.diags[uri] = p.get("diagnostics", [])
 
+    def _kill_proc(self) -> None:
+        self.closed = True
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=3.0)
+        except Exception:
+            pass
+
     def request(self, method: str, params: Any, timeout: float = 300.0) -> Any:
-        rid = self.next_id
-        self.next_id += 1
-        ev = threading.Event()
-        box: Dict[str, Any] = {}
-        self.pending[rid] = (ev, box)
-        self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        with self.pending_lock:
+            rid = self.next_id
+            self.next_id += 1
+            ev = threading.Event()
+            box: Dict[str, Any] = {}
+            self.pending[rid] = (ev, box)
+        self._send_raw(
+            {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+        )
         if not ev.wait(timeout=timeout):
-            self.pending.pop(rid, None)
-            self.notify("$/cancelRequest", {"id": rid})
-            raise TimeoutError(f"Request {method} timed out after {timeout}s")
+            # Send $/cancelRequest and verify the worker actually yields within grace window.
+            try:
+                self.notify("$/cancelRequest", {"id": rid})
+            except Exception:
+                pass
+            responded = ev.wait(timeout=CANCEL_GRACE_SEC)
+            with self.pending_lock:
+                self.pending.pop(rid, None)
+            if not responded:
+                self.wedged = True
+                self._kill_proc()
+                raise WorkerWedgedError(
+                    f"Request {method} timed out after {timeout}s; "
+                    f"worker did not respond to $/cancelRequest within {CANCEL_GRACE_SEC}s and was killed"
+                )
+            raise TimeoutError(
+                f"Request {method} timed out after {timeout}s (cancelled cleanly)"
+            )
         if "error" in box:
             raise RuntimeError(json.dumps(box["error"]))
         return box.get("result")
@@ -340,6 +422,7 @@ class CoqLspWorker:
                 "capabilities": {},
                 "initializationOptions": {
                     "admit_on_bad_qed": False,
+                    "check_only_on_request": not EAGER_CHECK,
                     "eager_diagnostics": True,
                     "send_perf_data": False,
                     "goal_after_tactic": True,
@@ -350,14 +433,50 @@ class CoqLspWorker:
         )
         self.notify("initialized", {})
 
+    def _begin_action(self, action: str, file_path: Optional[str] = None) -> None:
+        self.busy = True
+        self.current_action = action
+        self.current_file = file_path
+        self.action_started_at = time.monotonic()
+
+    def _end_action(self) -> None:
+        self.busy = False
+        self.current_action = None
+        self.current_file = None
+        self.action_started_at = None
+
+    def _maybe_auto_trim(self) -> bool:
+        if self.closed or TRIM_RAM_GB <= 0:
+            return False
+        now = time.monotonic()
+        if (now - self.last_trim_at) < TRIM_COOLDOWN_SEC:
+            return False
+        rss_gib = get_rss_kb(self.proc.pid) / 1048576.0
+        if rss_gib < TRIM_RAM_GB:
+            return False
+        self.last_trim_at = now
+        try:
+            self.notify("coq/trimCaches", {})
+            after_gib = get_rss_kb(self.proc.pid) / 1048576.0
+            sys.stderr.write(
+                f"[rocq-lsp-daemon] AUTO-TRIM pid={self.proc.pid} "
+                f"RSS {rss_gib:.2f} -> {after_gib:.2f} GiB (threshold {TRIM_RAM_GB:.2f} GiB)\n"
+            )
+            return True
+        except Exception:
+            return False
+
     def sync_doc(self, file_path: str) -> Tuple[str, int, str]:
         real_path = os.path.realpath(file_path)
         uri = Path(real_path).as_uri()
         with open(real_path, "r", encoding="utf-8") as f:
             text = f.read()
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if uri not in self.docs:
             ver = 1
             self.docs[uri] = ver
+            self.doc_hashes[uri] = text_hash
+            self.diags[uri] = []
             self.notify(
                 "textDocument/didOpen",
                 {
@@ -369,9 +488,11 @@ class CoqLspWorker:
                     }
                 },
             )
-        else:
+        elif self.doc_hashes.get(uri) != text_hash:
             ver = self.docs[uri] + 1
             self.docs[uri] = ver
+            self.doc_hashes[uri] = text_hash
+            self.diags[uri] = []
             self.notify(
                 "textDocument/didChange",
                 {
@@ -379,6 +500,8 @@ class CoqLspWorker:
                     "contentChanges": [{"text": text}],
                 },
             )
+        else:
+            ver = self.docs[uri]
         return uri, ver, text
 
     def check(
@@ -387,217 +510,345 @@ class CoqLspWorker:
         line: Optional[int] = None,
         col: Optional[int] = None,
         timeout: float = 300.0,
+        errors_only: bool = False,
+        max_goal_chars: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self.lock:
-            uri, ver, text = self.sync_doc(file_path)
-            lines = text.splitlines()
-            if line is None:
-                pos_line = max(0, len(lines) - 1)
-                pos_char = len(lines[-1]) if lines else 0
-            else:
-                pos_line = max(0, min(line - 1, max(0, len(lines) - 1)))
-                if col is None:
-                    pos_char = len(lines[pos_line]) if lines else 0
+            self._begin_action("check", file_path)
+            try:
+                uri, ver, text = self.sync_doc(file_path)
+                lines = text.splitlines()
+                if line is None:
+                    # Request strictly past the last line so Flèche reaches EOI
+                    # even under check_only_on_request=true.
+                    req_line = len(lines)
+                    req_char = 0
+                    disp_line = len(lines)
+                    disp_char = len(lines[-1]) if lines else 0
+                    max_err_line = max(0, len(lines))
                 else:
-                    pos_char = max(0, col)
+                    req_line = max(0, min(line - 1, max(0, len(lines) - 1)))
+                    if col is None:
+                        req_char = len(lines[req_line]) if lines else 0
+                    else:
+                        req_char = max(0, col)
+                    disp_line = req_line + 1
+                    disp_char = req_char
+                    max_err_line = req_line
 
-            res = self.request(
-                "proof/goals",
-                {
-                    "textDocument": {"uri": uri, "version": ver},
-                    "position": {"line": pos_line, "character": pos_char},
-                    "pp_format": "Str",
-                },
-                timeout=timeout,
-            )
-            diags = self.diags.get(uri, [])
-            errors = [
-                d
-                for d in diags
-                if d.get("severity") == 1
-                and d.get("range", {}).get("start", {}).get("line", 0) <= pos_line
-            ]
-            return {
-                "ok": len(errors) == 0,
-                "uri": uri,
-                "version": ver,
-                "position": {"line": pos_line + 1, "col": pos_char},
-                "errors": errors,
-                "goals": res.get("goals") if isinstance(res, dict) else None,
-                "messages": res.get("messages", []) if isinstance(res, dict) else [],
-                "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
-            }
+                res = self.request(
+                    "proof/goals",
+                    {
+                        "textDocument": {"uri": uri, "version": ver},
+                        "position": {"line": req_line, "character": req_char},
+                        "pp_format": "Str",
+                    },
+                    timeout=timeout,
+                )
+                diags = self.diags.get(uri, [])
+                errors = [
+                    d
+                    for d in diags
+                    if d.get("severity") == 1
+                    and d.get("range", {}).get("start", {}).get("line", 0)
+                    <= max_err_line
+                ]
+                goals = (
+                    None
+                    if errors_only
+                    else (res.get("goals") if isinstance(res, dict) else None)
+                )
+                messages = res.get("messages", []) if isinstance(res, dict) else []
+                if max_goal_chars is not None and max_goal_chars > 0:
+                    errors = truncate_payload(errors, max_goal_chars)
+                    goals = truncate_payload(goals, max_goal_chars)
+                    messages = truncate_payload(messages, max_goal_chars)
+                auto_trimmed = self._maybe_auto_trim()
+                out: Dict[str, Any] = {
+                    "ok": len(errors) == 0,
+                    "uri": uri,
+                    "version": ver,
+                    "position": {"line": disp_line, "col": disp_char},
+                    "errors": errors,
+                    "goals": goals,
+                    "messages": messages,
+                    "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
+                }
+                if auto_trimmed:
+                    out["auto_trimmed"] = True
+                return out
+            finally:
+                self._end_action()
 
     def query(
-        self, file_path: str, line: int, col: int, command: str, timeout: float = 60.0
+        self,
+        file_path: str,
+        line: int,
+        col: int,
+        command: str,
+        timeout: float = 60.0,
+        max_goal_chars: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self.lock:
-            uri, ver, text = self.sync_doc(file_path)
-            lines = text.splitlines()
-            pos_line = max(0, min(line - 1, max(0, len(lines) - 1)))
-            pos_char = col if col >= 0 else (len(lines[pos_line]) if lines else 0)
-            cmd = command.strip()
-            if not cmd.endswith("."):
-                cmd += "."
-            res = self.request(
-                "petanque/run_at_point",
-                {
-                    "textDocument": {"uri": uri, "version": ver},
-                    "position": {"line": pos_line, "character": pos_char},
-                    "command": cmd,
-                },
-                timeout=timeout,
-            )
-            return {"ok": True, "result": res}
-
-    def save_vo(
-        self, file_path: str, timeout: float = 300.0
-    ) -> Dict[str, Any]:
-        with self.lock:
-            real_path = os.path.realpath(file_path)
-            uri, ver, text = self.sync_doc(real_path)
-            lines = text.splitlines()
-            pos_line = max(0, len(lines) - 1)
-            pos_char = len(lines[-1]) if lines else 0
-
-            # Wait for full document check to EOF
-            self.request(
-                "proof/goals",
-                {
-                    "textDocument": {"uri": uri, "version": ver},
-                    "position": {"line": pos_line, "character": pos_char},
-                    "pp_format": "Str",
-                },
-                timeout=timeout,
-            )
-            diags = self.diags.get(uri, [])
-            errors = [d for d in diags if d.get("severity") == 1]
-            if errors:
-                return {
-                    "ok": False,
-                    "error": "Document has error diagnostics; refusing to emit .vo",
-                    "errors": errors,
-                }
-
-            # Compute exact canonical key matching `rocq-shim`
-            rel_file = os.path.relpath(real_path, self.ws_root)
-            build_v = os.path.normpath(
-                os.path.join(self.ws_root, "_build", "default", rel_file)
-            )
-            _, _, _, _, ldir = vo_cache.canonicalize_rocq_args(
-                self.canonical_flags + [build_v], self.ws_root
-            )
-            if not ldir:
-                raise RuntimeError(f"Could not determine logical dirpath for {real_path}")
-
-            src_sha256 = vo_cache.sha256_file(real_path)
-            key = vo_cache.compute_cache_key(ldir, self.canonical_flags, src_sha256)
-            entry_dir, out_vo, out_glob, meta_path = vo_cache.cache_entry_paths(key)
-            os.makedirs(entry_dir, exist_ok=True)
-
-            t0 = time.monotonic()
-            res = self.request(
-                "coq/saveVo",
-                {
-                    "textDocument": {"uri": uri},
-                    "out_vo": out_vo,
-                    "out_glob": out_glob,
-                    "allow_errors": False,
-                    "return_meta": True,
-                },
-                timeout=timeout,
-            )
-            save_ms = (time.monotonic() - t0) * 1000.0
-            if not isinstance(res, dict) or res.get("ldir") != ldir:
-                raise RuntimeError(
-                    f"coq/saveVo ldir mismatch: expected {ldir}, got {res}"
+            self._begin_action("query", file_path)
+            try:
+                uri, ver, text = self.sync_doc(file_path)
+                lines = text.splitlines()
+                pos_line = max(0, min(line - 1, max(0, len(lines) - 1)))
+                pos_char = col if col >= 0 else (len(lines[pos_line]) if lines else 0)
+                cmd = command.strip()
+                if not cmd.endswith("."):
+                    cmd += "."
+                res = self.request(
+                    "petanque/run_at_point",
+                    {
+                        "textDocument": {"uri": uri, "version": ver},
+                        "position": {"line": pos_line, "character": pos_char},
+                        "command": cmd,
+                    },
+                    timeout=timeout,
                 )
+                if max_goal_chars is not None and max_goal_chars > 0:
+                    res = truncate_payload(res, max_goal_chars)
+                auto_trimmed = self._maybe_auto_trim()
+                out: Dict[str, Any] = {
+                    "ok": True,
+                    "position": {"line": pos_line + 1, "col": pos_char},
+                    "result": res,
+                }
+                if auto_trimmed:
+                    out["auto_trimmed"] = True
+                return out
+            finally:
+                self._end_action()
 
-            meta = {
-                "v": vo_cache.CACHE_VERSION,
-                "key": key,
-                "ldir": ldir,
-                "source_file": real_path,
-                "src_sha256": src_sha256,
-                "zero_errors": True,
-                "deps": res.get("deps", []),
-                "saved_at": int(time.time()),
-            }
-            vo_cache.write_meta_atomic(meta_path, meta)
-            return {
-                "ok": True,
-                "key": key,
-                "ldir": ldir,
-                "vo": out_vo,
-                "glob": out_glob,
-                "meta": meta_path,
-                "dep_count": len(meta["deps"]),
-                "save_ms": round(save_ms, 1),
-                "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
-            }
+    def save_vo(self, file_path: str, timeout: float = 300.0) -> Dict[str, Any]:
+        with self.lock:
+            self._begin_action("save_vo", file_path)
+            try:
+                real_path = os.path.realpath(file_path)
+                uri, ver, text = self.sync_doc(real_path)
+                lines = text.splitlines()
+
+                # Wait for full document check strictly past EOF so Completion.Yes is reached
+                # even when check_only_on_request=true.
+                self.request(
+                    "proof/goals",
+                    {
+                        "textDocument": {"uri": uri, "version": ver},
+                        "position": {"line": len(lines), "character": 0},
+                        "pp_format": "Str",
+                    },
+                    timeout=timeout,
+                )
+                diags = self.diags.get(uri, [])
+                errors = [d for d in diags if d.get("severity") == 1]
+                if errors:
+                    return {
+                        "ok": False,
+                        "error": "Document has error diagnostics; refusing to emit .vo",
+                        "errors": errors,
+                    }
+
+                # Compute exact canonical key matching `rocq-shim`
+                rel_file = os.path.relpath(real_path, self.ws_root)
+                build_v = os.path.normpath(
+                    os.path.join(self.ws_root, "_build", "default", rel_file)
+                )
+                _, _, _, _, ldir = vo_cache.canonicalize_rocq_args(
+                    self.canonical_flags + [build_v], self.ws_root
+                )
+                if not ldir:
+                    raise RuntimeError(
+                        f"Could not determine logical dirpath for {real_path}"
+                    )
+
+                src_sha256 = vo_cache.sha256_file(real_path)
+                key = vo_cache.compute_cache_key(ldir, self.canonical_flags, src_sha256)
+                entry_dir, out_vo, out_glob, meta_path = vo_cache.cache_entry_paths(key)
+                os.makedirs(entry_dir, exist_ok=True)
+
+                t0 = time.monotonic()
+                res = self.request(
+                    "coq/saveVo",
+                    {
+                        "textDocument": {"uri": uri},
+                        "out_vo": out_vo,
+                        "out_glob": out_glob,
+                        "allow_errors": False,
+                        "return_meta": True,
+                    },
+                    timeout=timeout,
+                )
+                save_ms = (time.monotonic() - t0) * 1000.0
+                if not isinstance(res, dict) or res.get("ldir") != ldir:
+                    raise RuntimeError(
+                        f"coq/saveVo ldir mismatch: expected {ldir}, got {res}"
+                    )
+
+                meta = {
+                    "v": vo_cache.CACHE_VERSION,
+                    "key": key,
+                    "ldir": ldir,
+                    "source_file": real_path,
+                    "src_sha256": src_sha256,
+                    "zero_errors": True,
+                    "deps": res.get("deps", []),
+                    "saved_at": int(time.time()),
+                }
+                vo_cache.write_meta_atomic(meta_path, meta)
+                auto_trimmed = self._maybe_auto_trim()
+                out: Dict[str, Any] = {
+                    "ok": True,
+                    "key": key,
+                    "ldir": ldir,
+                    "vo": out_vo,
+                    "glob": out_glob,
+                    "meta": meta_path,
+                    "dep_count": len(meta["deps"]),
+                    "save_ms": round(save_ms, 1),
+                    "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
+                }
+                if auto_trimmed:
+                    out["auto_trimmed"] = True
+                return out
+            finally:
+                self._end_action()
+
+    def close_doc(self, file_path: str) -> Dict[str, Any]:
+        with self.lock:
+            self._begin_action("close", file_path)
+            try:
+                real_path = os.path.realpath(file_path)
+                uri = Path(real_path).as_uri()
+                existed = uri in self.docs
+                if existed:
+                    self.notify(
+                        "textDocument/didClose",
+                        {"textDocument": {"uri": uri}},
+                    )
+                    self.docs.pop(uri, None)
+                    self.doc_hashes.pop(uri, None)
+                    self.diags.pop(uri, None)
+                self._maybe_auto_trim()
+                return {
+                    "ok": True,
+                    "closed": existed,
+                    "uri": uri,
+                    "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
+                }
+            finally:
+                self._end_action()
 
     def trim(self) -> None:
         with self.lock:
+            self.last_trim_at = time.monotonic()
             self.notify("coq/trimCaches", {})
 
     def reload(self) -> None:
         with self.lock:
             self.notify("coq/workspace_update", {})
 
-    def stop(self) -> None:
-        try:
-            self.request("shutdown", None, timeout=5.0)
-            self.notify("exit", None)
-        except Exception:
-            pass
+    def status_dict(self) -> Dict[str, Any]:
+        elapsed = (
+            round(time.monotonic() - self.action_started_at, 2)
+            if self.busy and self.action_started_at is not None
+            else None
+        )
+        return {
+            "ws_root": self.ws_root,
+            "theory_dir": self.theory_dir,
+            "pid": self.proc.pid,
+            "rss_gib": round(get_rss_kb(self.proc.pid) / 1048576.0, 2),
+            "busy": self.busy,
+            "current_action": self.current_action,
+            "current_file": self.current_file,
+            "elapsed_sec": elapsed,
+            "open_docs": list(self.docs.keys()),
+        }
+
+    def stop(self, force: bool = False) -> None:
+        self.closed = True
+        if not force and not self.busy and self.lock.acquire(blocking=False):
+            try:
+                try:
+                    self.request("shutdown", None, timeout=3.0)
+                    self.notify("exit", None)
+                except Exception:
+                    pass
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=2.0)
+                    return
+                except Exception:
+                    pass
+            finally:
+                self.lock.release()
         try:
             self.proc.terminate()
-            self.proc.wait(timeout=3.0)
+            self.proc.wait(timeout=1.5)
         except Exception:
-            try:
-                self.proc.kill()
-            except Exception:
-                pass
+            self._kill_proc()
 
 
 class Daemon:
     def __init__(self, sock_path: str):
         self.sock_path = sock_path
         self.workers: Dict[Tuple[str, str], CoqLspWorker] = {}
+        self.restart_info: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.lock = threading.Lock()
         self.running = True
         self.watchdog_thread = threading.Thread(target=self._rss_watchdog, daemon=True)
         self.watchdog_thread.start()
+
+    def _record_restart(self, key: Tuple[str, str], reason: str) -> None:
+        info = self.restart_info.setdefault(
+            key, {"count": 0, "reason": None, "pending_notice": False}
+        )
+        info["count"] += 1
+        info["reason"] = reason
+        info["pending_notice"] = True
 
     def _rss_watchdog(self) -> None:
         limit_kb = int(MAX_RAM_GB * 1024 * 1024)
         while self.running:
             time.sleep(1.0)
             with self.lock:
-                dead = []
+                dead: List[Tuple[Tuple[str, str], str]] = []
                 for k, w in self.workers.items():
                     if w.closed or w.proc.poll() is not None:
-                        dead.append(k)
+                        reason = "wedged" if w.wedged else "exited"
+                        dead.append((k, reason))
                         continue
                     rss = get_rss_kb(w.proc.pid)
                     if rss > limit_kb:
                         sys.stderr.write(
-                            f"[rocq-lsp-daemon] KILLING worker {k} pid={w.proc.pid} RSS={rss/1048576:.2f} GiB > {MAX_RAM_GB} GiB\n"
+                            f"[rocq-lsp-daemon] KILLING worker {k} pid={w.proc.pid} "
+                            f"RSS={rss/1048576:.2f} GiB > {MAX_RAM_GB} GiB\n"
                         )
-                        w.proc.kill()
-                        dead.append(k)
-                for k in dead:
+                        w._kill_proc()
+                        dead.append((k, "rss_limit"))
+                for k, reason in dead:
                     self.workers.pop(k, None)
+                    self._record_restart(k, reason)
 
-    def get_worker(self, file_path: str) -> CoqLspWorker:
+    def get_worker(self, file_path: str) -> Tuple[CoqLspWorker, Optional[str]]:
         ws_root, theory_dir = find_workspace_root(file_path)
         key = (ws_root, theory_dir)
         with self.lock:
             w = self.workers.get(key)
             if w is None or w.closed or w.proc.poll() is not None:
+                if w is not None and not self.restart_info.get(key, {}).get(
+                    "pending_notice"
+                ):
+                    self._record_restart(key, "wedged" if w.wedged else "exited")
                 w = CoqLspWorker(ws_root, theory_dir, file_path)
                 self.workers[key] = w
-            return w
+                info = self.restart_info.get(key)
+                if info and info.get("pending_notice"):
+                    info["pending_notice"] = False
+                    return w, info.get("reason")
+            return w, None
 
     def handle(self, req: Dict[str, Any]) -> Dict[str, Any]:
         action = req.get("action")
@@ -606,60 +857,129 @@ class Daemon:
                 return {"ok": True, "pid": os.getpid()}
             if action == "status":
                 with self.lock:
-                    ws = [
-                        {
-                            "ws_root": k[0],
-                            "theory_dir": k[1],
-                            "pid": w.proc.pid,
-                            "rss_gib": round(get_rss_kb(w.proc.pid) / 1048576.0, 2),
-                            "open_docs": list(w.docs.keys()),
+                    ws = []
+                    for k, w in self.workers.items():
+                        d = w.status_dict()
+                        info = self.restart_info.get(k)
+                        if info:
+                            d["restarts"] = info["count"]
+                            d["last_restart_reason"] = info["reason"]
+                        ws.append(d)
+                    dead_restarts = {
+                        f"{k[0]}::{k[1]}": {
+                            "restarts": info["count"],
+                            "last_restart_reason": info["reason"],
                         }
-                        for k, w in self.workers.items()
-                    ]
-                return {"ok": True, "pid": os.getpid(), "workers": ws}
+                        for k, info in self.restart_info.items()
+                        if k not in self.workers
+                    }
+                out: Dict[str, Any] = {"ok": True, "pid": os.getpid(), "workers": ws}
+                if dead_restarts:
+                    out["stopped_workers"] = dead_restarts
+                return out
             if action == "stop":
-                with self.lock:
-                    for w in self.workers.values():
-                        w.stop()
-                    self.workers.clear()
                 self.running = False
+                with self.lock:
+                    workers = list(self.workers.values())
+                    self.workers.clear()
+                for w in workers:
+                    w.stop(force=w.busy)
                 return {"ok": True}
             if action == "trim":
                 with self.lock:
-                    for w in self.workers.values():
-                        w.trim()
+                    workers = list(self.workers.values())
+                for w in workers:
+                    w.trim()
                 return {"ok": True}
             if action == "reload":
                 with self.lock:
-                    for w in self.workers.values():
-                        w.reload()
+                    workers = list(self.workers.values())
+                for w in workers:
+                    w.reload()
                 return {"ok": True}
 
             file_path = req["file"]
-            w = self.get_worker(file_path)
-            if action == "check":
-                return w.check(
-                    file_path,
-                    line=req.get("line"),
-                    col=req.get("col"),
-                    timeout=float(req.get("timeout", 300.0)),
-                )
-            if action == "query":
-                return w.query(
-                    file_path,
-                    line=int(req["line"]),
-                    col=int(req.get("col", -1)),
-                    command=req["command"],
-                    timeout=float(req.get("timeout", 60.0)),
-                )
-            if action == "save_vo":
-                return w.save_vo(
-                    file_path,
-                    timeout=float(req.get("timeout", 300.0)),
-                )
-            return {"ok": False, "error": f"Unknown action: {action}"}
+            if action == "close":
+                ws_root, theory_dir = find_workspace_root(file_path)
+                key = (ws_root, theory_dir)
+                with self.lock:
+                    w = self.workers.get(key)
+                if w is None or w.closed or w.proc.poll() is not None:
+                    return {
+                        "ok": True,
+                        "closed": False,
+                        "uri": Path(os.path.realpath(file_path)).as_uri(),
+                    }
+                return w.close_doc(file_path)
+
+            ws_root, theory_dir = find_workspace_root(file_path)
+            key = (ws_root, theory_dir)
+            w, restarted_reason = self.get_worker(file_path)
+            try:
+                if action == "check":
+                    resp = w.check(
+                        file_path,
+                        line=req.get("line"),
+                        col=req.get("col"),
+                        timeout=float(req.get("timeout", 300.0)),
+                        errors_only=bool(req.get("errors_only", False)),
+                        max_goal_chars=req.get("max_goal_chars"),
+                    )
+                elif action == "query":
+                    resp = w.query(
+                        file_path,
+                        line=int(req["line"]),
+                        col=int(req.get("col", -1)),
+                        command=req["command"],
+                        timeout=float(req.get("timeout", 60.0)),
+                        max_goal_chars=req.get("max_goal_chars"),
+                    )
+                elif action == "save_vo":
+                    resp = w.save_vo(
+                        file_path,
+                        timeout=float(req.get("timeout", 300.0)),
+                    )
+                else:
+                    return {"ok": False, "error": f"Unknown action: {action}"}
+            except WorkerWedgedError as e:
+                with self.lock:
+                    if self.workers.get(key) is w:
+                        self.workers.pop(key, None)
+                        self._record_restart(key, "wedged")
+                return {"ok": False, "error": str(e), "worker_killed": True}
+
+            if restarted_reason is not None:
+                resp["worker_restarted"] = True
+                resp["restart_reason"] = restarted_reason
+            return resp
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        with conn:
+            try:
+                data = b""
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                    if b"\n" in data:
+                        break
+                if not data:
+                    return
+                req = json.loads(data.decode("utf-8"))
+                resp = self.handle(req)
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except Exception as e:
+                try:
+                    conn.sendall(
+                        (json.dumps({"ok": False, "error": str(e)}) + "\n").encode(
+                            "utf-8"
+                        )
+                    )
+                except Exception:
+                    pass
 
     def serve(self) -> None:
         if os.path.exists(self.sock_path):
@@ -667,27 +987,17 @@ class Daemon:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(self.sock_path)
         srv.listen(16)
-        srv.settimeout(1.0)
+        srv.settimeout(0.5)
         try:
             while self.running:
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
                     continue
-                with conn:
-                    data = b""
-                    while True:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        data += chunk
-                        if b"\n" in data:
-                            break
-                    if not data:
-                        continue
-                    req = json.loads(data.decode("utf-8"))
-                    resp = self.handle(req)
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                t = threading.Thread(
+                    target=self._handle_conn, args=(conn,), daemon=True
+                )
+                t.start()
         finally:
             srv.close()
             if os.path.exists(self.sock_path):

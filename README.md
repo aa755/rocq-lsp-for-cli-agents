@@ -38,14 +38,15 @@ Agent / Editor
 ## Repository Layout
 
 - `bin/rocq-shim` — stateless `rocq` wrapper for Dune (zero pip deps, zero socket/daemon needed at `dune build` time)
-- `bin/rocq-lsp-ctl` — stateless CLI (`check`, `query`, `save-vo`, `trim`, `reload`, `status`, `stop`)
-- `bin/rocq-lsp-daemon` — persistent `coq-lsp` supervisor (per-theory Dune flag discovery + 40 GiB RSS guard)
+- `bin/rocq-lsp-ctl` — stateless CLI (`check`, `query`, `save-vo`, `close`, `trim`, `reload`, `status`, `stop`)
+- `bin/rocq-lsp-daemon` — persistent `coq-lsp` supervisor (lazy `check_only_on_request` checking, no-op `didChange` deduplication, cancel verification + wedged-worker kill/respawn, proactive RSS trimming + 40 GiB hard cap, non-blocking `status`/`stop`)
 - `lib/vo_cache.py` — shared canonical flag normalization & cache verification
 - `patches/rocq-lsp-save-vo-meta.patch` — minimal patch submitted upstream as [`rocq-community/rocq-lsp#1131`](https://github.com/rocq-community/rocq-lsp/pull/1131) (error-gated `coq/saveVo`, atomic `out_vo`/`out_glob`, kernel `Library.loaded_libraries` dep digests)
 - `scripts/setup-dune-shim.sh` — one-command directory-scoped Dune wiring (works even with in-tree vendored Rocq!)
 - `scripts/cache-inspect.sh` — inspect hit/miss stats and cache size (`--clear` to wipe)
 - `skill/SKILL.md` — drop-in skill file for Antigravity / Claude Code / Codex
-- `tests/test_cache_and_shim.py` — unit & integration tests
+- `tests/test_cache_and_shim.py` — unit & integration tests for `vo_cache.py` and `rocq-shim`
+- `tests/test_daemon.py` — mock-LSP end-to-end tests for daemon reliability, cancellation/wedge recovery, non-blocking `status`/`stop`, and CLI flags
 
 ## Quickstart
 
@@ -66,11 +67,19 @@ eval "$(./scripts/setup-dune-shim.sh --path-only)"
 
 ### 3. Develop interactively, emit `.vo`, and let Dune adopt it
 ```sh
-./bin/rocq-lsp-ctl check path/to/your/theory/Foo.v --line 80
-./bin/rocq-lsp-ctl query path/to/your/theory/Foo.v 80 "Search bar."
+./bin/rocq-lsp-ctl check path/to/your/theory/Foo.v --line 80 --errors-only
+./bin/rocq-lsp-ctl query path/to/your/theory/Foo.v --line 80 --before "Search bar."
 ./bin/rocq-lsp-ctl save-vo path/to/your/theory/Foo.v
+./bin/rocq-lsp-ctl close path/to/your/theory/Foo.v
 ROCQ_VO_CACHE_VERBOSE=1 dune build path/to/your/theory/Foo.vo
 ```
+
+### Daemon Environment Variables
+- `ROCQ_MAX_RAM_GB` (default `40`) — hard per-worker RSS kill limit
+- `ROCQ_TRIM_RAM_GB` (default `80%` of `ROCQ_MAX_RAM_GB`) — proactive `coq/trimCaches` threshold between requests
+- `ROCQ_TRIM_COOLDOWN_SEC` (default `60`) — minimum interval between automatic trims
+- `ROCQ_CANCEL_GRACE_SEC` (default `5`) — grace period after `$/cancelRequest` before killing a wedged worker
+- `ROCQ_LSP_EAGER=1` — opt out of lazy `check_only_on_request: true` mode
 
 ### 4. Install the Agent Skill
 Copy `skill/SKILL.md` to `~/.gemini/config/skills/rocq-lsp-vo/SKILL.md` (or `.agents/skills/rocq-lsp-vo/SKILL.md`).
