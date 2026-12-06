@@ -21,10 +21,24 @@ sys.path.insert(0, os.path.join(os.path.dirname(SCRIPT_DIR), "lib"))
 import vo_cache  # noqa: E402
 
 
+def _is_shim_script(path: str, self_real: str) -> bool:
+    if os.path.realpath(path) == self_real:
+        return True
+    try:
+        with open(path, "rb") as f:
+            head = f.read(256)
+        if head.startswith(b"#!") and b"rocq-shim" in head:
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def find_real_rocq() -> str:
     env_real = os.environ.get("ROCQ_SHIM_REAL_ROCQ")
     if env_real and os.path.isfile(env_real):
         return env_real
+    self_real = os.path.realpath(__file__)
     # Check workspace composed build binary if running inside _build/default
     cwd = os.getcwd()
     cand = os.path.join(cwd, "vendored", "rocq", "topbin", "rocq.exe")
@@ -34,19 +48,18 @@ def find_real_rocq() -> str:
     cur = cwd
     for _ in range(8):
         c2 = os.path.join(cur, "_build", "install", "default", "bin", "rocq")
-        if os.path.isfile(c2) and os.path.realpath(c2) != os.path.realpath(__file__):
+        if os.path.isfile(c2) and not _is_shim_script(c2, self_real):
             return c2
         parent = os.path.dirname(cur)
         if parent == cur:
             break
         cur = parent
-    # Fallback to PATH excluding ourselves
-    self_real = os.path.realpath(__file__)
+    # Fallback to PATH excluding ourselves and any wrapper stub pointing to rocq-shim
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if not d:
             continue
         p = os.path.join(d, "rocq")
-        if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.realpath(p) != self_real:
+        if os.path.isfile(p) and os.access(p, os.X_OK) and not _is_shim_script(p, self_real):
             return p
     sys.stderr.write("rocq-shim: could not locate real rocq binary (set ROCQ_SHIM_REAL_ROCQ)\n")
     sys.exit(127)

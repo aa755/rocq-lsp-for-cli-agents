@@ -129,8 +129,34 @@ def test_shim_hit_and_bypass():
         assert r2.returncode == 42 and "REAL_ROCQ_CALLED" in r2.stdout
 
 
+def test_shim_skips_dune_wrapper_stub_on_path():
+    """Dune places a copy of the `./rocq-shim` wrapper stub as `.bin/rocq` at the front of PATH.
+    Verify `rocq-shim` skips that stub instead of self-recursing forever."""
+    with tempfile.TemporaryDirectory() as tmp:
+        shim = os.path.join(ROOT, "bin", "rocq-shim")
+        stub_dir = os.path.join(tmp, "dune_bin")
+        real_dir = os.path.join(tmp, "real_bin")
+        os.makedirs(stub_dir)
+        os.makedirs(real_dir)
+
+        stub_rocq = os.path.join(stub_dir, "rocq")
+        open(stub_rocq, "w").write(f"#!/usr/bin/env bash\nexec {shim} \"$@\"\n")
+        os.chmod(stub_rocq, 0o755)
+
+        real_rocq = os.path.join(real_dir, "rocq")
+        open(real_rocq, "w").write("#!/usr/bin/env bash\necho REAL_DEP_OK\nexit 0\n")
+        os.chmod(real_rocq, 0o755)
+
+        env = os.environ.copy()
+        env.pop("ROCQ_SHIM_REAL_ROCQ", None)
+        env["PATH"] = stub_dir + os.pathsep + real_dir + os.pathsep + env.get("PATH", "")
+        r = subprocess.run([stub_rocq, "dep", "Foo.v"], cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0 and "REAL_DEP_OK" in r.stdout, f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+
+
 if __name__ == "__main__":
     test_flag_canonicalization_matches_top_and_compile()
     test_cache_verify_hit_and_dep_invalidation()
     test_shim_hit_and_bypass()
+    test_shim_skips_dune_wrapper_stub_on_path()
     print("ALL UNIT TESTS PASSED!")

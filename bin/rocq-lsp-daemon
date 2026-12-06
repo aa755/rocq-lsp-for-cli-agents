@@ -52,7 +52,7 @@ def default_socket_path(server: str = "default") -> str:
     return os.path.join(d, f"{safe}.sock")
 
 
-def find_coq_lsp_bin(ws_root: str) -> str:
+def find_coq_lsp_bin(ws_root: str, extra_dirs: Optional[List[str]] = None) -> str:
     env_bin = os.environ.get("ROCQ_LSP_BIN")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
@@ -63,8 +63,11 @@ def find_coq_lsp_bin(ws_root: str) -> str:
         cand = os.path.join(ws_root, rel)
         if os.path.isfile(cand):
             return cand
+    search_dirs = list(extra_dirs or []) + os.environ.get("PATH", "").split(os.pathsep)
     for name in ("coq-lsp", "rocq-lsp"):
-        for d in os.environ.get("PATH", "").split(os.pathsep):
+        for d in search_dirs:
+            if not d:
+                continue
             p = os.path.join(d, name)
             if os.path.isfile(p) and os.access(p, os.X_OK):
                 return p
@@ -112,28 +115,47 @@ def discover_dune_flags(ws_root: str, file_path: str) -> List[str]:
         env["OCAMLPATH"] = ws_lib + (
             os.pathsep + env["OCAMLPATH"] if env.get("OCAMLPATH") else ""
         )
+    dune_wrapper = os.path.join(ws_root, "scripts", "dune-rocq.sh")
+    if os.path.isfile(dune_wrapper):
+        cmd = ["sh", dune_wrapper, "rocq", "top", "--no-build", "--toplevel=echo", rel]
+    else:
+        cmd = ["dune", "rocq", "top", "--no-build", "--toplevel=echo", rel]
     out = subprocess.check_output(
-        ["dune", "rocq", "top", "--no-build", "--toplevel=echo", rel],
+        cmd,
         cwd=ws_root,
         env=env,
+        stderr=subprocess.DEVNULL,
         text=True,
     )
     return shlex.split(out.strip())
 
 
+def derive_build_default_dir(
+    ws_root: str, sample_file: str, topfile_path: Optional[str]
+) -> str:
+    """Derive Dune's `<build-dir>/default` root from `-topfile` (supports custom `--build-dir`)."""
+    rel_sample = os.path.relpath(os.path.realpath(sample_file), ws_root)
+    if topfile_path:
+        suffix = os.sep + rel_sample
+        if topfile_path.endswith(suffix):
+            return os.path.normpath(topfile_path[: -len(suffix)])
+    return os.path.normpath(os.path.join(ws_root, "_build", "default"))
+
+
 def write_temp_rocqproject(
-    ws_root: str, theory_dir: str, raw_dune_args: List[str]
-) -> Tuple[str, List[str], Optional[str], set]:
+    ws_root: str, theory_dir: str, raw_dune_args: List[str], sample_file: str
+) -> Tuple[str, List[str], Optional[str], set, str]:
     """
     Build a temp root directory containing _RocqProject with exact Dune flags
     plus the source-tree -R mapping for `theory_dir` so `dirpath_of_uri` resolves
     source files to the exact Dune logical path.
 
-    Returns (temp_root_dir, canonical_flags, ldir_prefix, extra_source_paths).
+    Returns (temp_root_dir, canonical_flags, ldir_prefix, extra_source_paths, build_default_dir).
     """
-    canonical, _, _, _, _ = vo_cache.canonicalize_rocq_args(raw_dune_args, ws_root)
+    canonical, topfile_v, _, _, _ = vo_cache.canonicalize_rocq_args(raw_dune_args, ws_root)
+    build_default = derive_build_default_dir(ws_root, sample_file, topfile_v)
     rel_theory = os.path.relpath(theory_dir, ws_root)
-    build_theory = os.path.normpath(os.path.join(ws_root, "_build", "default", rel_theory))
+    build_theory = os.path.normpath(os.path.join(build_default, rel_theory))
 
     lines: List[str] = []
     extra_source_paths = set()
@@ -181,7 +203,7 @@ def write_temp_rocqproject(
     rp_path = os.path.join(root_dir, "_RocqProject")
     with open(rp_path, "w") as f:
         f.write("\n".join(lines) + "\n")
-    return root_dir, canonical, theory_lp, extra_source_paths
+    return root_dir, canonical, theory_lp, extra_source_paths, build_default
 
 
 def get_rss_kb(pid: int) -> int:
@@ -190,6 +212,16 @@ def get_rss_kb(pid: int) -> int:
             for line in f:
                 if line.startswith("VmRSS:"):
                     return int(line.split()[1])
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "rss=", "-p", str(pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return int(out)
     except Exception:
         pass
     return 0
@@ -224,7 +256,8 @@ class CoqLspWorker:
             self.canonical_flags,
             self.theory_lp,
             self.extra_source_paths,
-        ) = write_temp_rocqproject(ws_root, theory_dir, self.raw_dune_args)
+            self.build_default,
+        ) = write_temp_rocqproject(ws_root, theory_dir, self.raw_dune_args, sample_file)
         self.lock = threading.Lock()
         self.io_lock = threading.Lock()
         self.pending_lock = threading.Lock()
@@ -253,17 +286,42 @@ class CoqLspWorker:
                 os.pathsep + env["OCAMLPATH"] if env.get("OCAMLPATH") else ""
             )
 
-        coq_lsp = find_coq_lsp_bin(ws_root)
+        # Derive coqlib from ROCQ_COQLIB, vendored install dir, or Corelib -R flag
+        coqlib = os.environ.get("ROCQ_COQLIB")
+        if not coqlib or not os.path.isdir(coqlib):
+            cand = os.path.join(ws_root, "_build", "install", "default", "lib", "coq")
+            if os.path.isdir(cand):
+                coqlib = cand
+            else:
+                coqlib = None
+                for idx in range(len(self.canonical_flags) - 2):
+                    if (
+                        self.canonical_flags[idx] in ("-R", "-Q")
+                        and self.canonical_flags[idx + 2] == "Corelib"
+                    ):
+                        c2 = os.path.dirname(self.canonical_flags[idx + 1])
+                        if os.path.isdir(c2):
+                            coqlib = c2
+                            break
+        extra_bins: List[str] = []
+        if coqlib:
+            opam_lib = os.path.dirname(coqlib)
+            if os.path.isdir(os.path.join(opam_lib, "rocq-runtime")):
+                env["OCAMLPATH"] = opam_lib + (
+                    os.pathsep + env["OCAMLPATH"] if env.get("OCAMLPATH") else ""
+                )
+            opam_bin = os.path.join(os.path.dirname(opam_lib), "bin")
+            if os.path.isdir(opam_bin):
+                extra_bins.append(opam_bin)
+
+        coq_lsp = find_coq_lsp_bin(ws_root, extra_dirs=extra_bins)
         cmd = [coq_lsp]
-        coqlib = os.environ.get("ROCQ_COQLIB") or os.path.join(
-            ws_root, "_build", "install", "default", "lib", "coq"
-        )
-        if os.path.isdir(coqlib):
+        if coqlib and os.path.isdir(coqlib):
             cmd.append(f"--coqlib={coqlib}")
         ml_dirs: List[str] = []
         rel_theory = os.path.relpath(theory_dir, ws_root)
         build_theory = os.path.normpath(
-            os.path.join(ws_root, "_build", "default", rel_theory)
+            os.path.join(self.build_default, rel_theory)
         )
         i = 0
         n = len(self.canonical_flags)
@@ -653,7 +711,7 @@ class CoqLspWorker:
                 # Compute exact canonical key matching `rocq-shim`
                 rel_file = os.path.relpath(real_path, self.ws_root)
                 build_v = os.path.normpath(
-                    os.path.join(self.ws_root, "_build", "default", rel_file)
+                    os.path.join(self.build_default, rel_file)
                 )
                 _, _, _, _, ldir = vo_cache.canonicalize_rocq_args(
                     self.canonical_flags + [build_v], self.ws_root
