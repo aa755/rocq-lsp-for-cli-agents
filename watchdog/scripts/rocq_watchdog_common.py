@@ -514,7 +514,7 @@ def _queue_warning(
     pending = warnings.get("pending")
     if isinstance(pending, dict) and pending.get("dedupeKey") == dedupe_key:
         pending["wastedSec"] = round(max(float(pending.get("wastedSec", 0.0)), wasted_sec), 1)
-        return pending
+        return None
 
     strike = int(warnings.get("totalEmitted", 0)) + 1
     payload = {
