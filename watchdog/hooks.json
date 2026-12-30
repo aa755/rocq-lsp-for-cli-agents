@@ -1,0 +1,35 @@
+{
+  "rocq-watchdog": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/rocq_watchdog_hook.py pre_tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/rocq_watchdog_hook.py post_tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/rocq_watchdog_hook.py pre_invocation",
+        "timeout": 5
+      }
+    ]
+  }
+}

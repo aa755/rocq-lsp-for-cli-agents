@@ -1,0 +1,7 @@
+{
+  "name": "rocq-watchdog",
+  "displayName": "Rocq Incremental Watchdog",
+  "version": "1.0.0",
+  "description": "Detects non-interactive whole-file Rocq recompilation loops via live rocqworker/Docker process inspection and Antigravity lifecycle hooks, automatically warning the offending thread to use rocq-lsp-ctl.",
+  "repository": "https://github.com/aa755/rocq-lsp-for-cli-agents"
+}

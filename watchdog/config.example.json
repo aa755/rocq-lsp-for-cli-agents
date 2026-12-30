@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "pollSec": 2.0,
+  "repeatCompileWarnThreshold": 2,
+  "slowSingleCompileSec": 10.0,
+  "largeFileLines": 300,
+  "minPostToolFallbackSec": 1.5,
+  "blockOnStrike": 0,
+  "showUserBanner": true,
+  "telemetryLog": "~/.cache/rocq-watchdog/telemetry.jsonl",
+  "customHint": ""
+}

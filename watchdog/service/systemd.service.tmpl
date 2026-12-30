@@ -1,0 +1,13 @@
+[Unit]
+Description=Rocq Incremental Compile Watchdog Daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=__PYTHON3__ __DAEMON_SCRIPT__
+Environment=PATH=__PATH__
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
